@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -34,6 +35,8 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import org.xmlpull.v1.XmlPullParser
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -121,34 +124,92 @@ object Converters {
     }
 
     fun imagesToPdf(ctx: Context, uris: List<Uri>, a4: Boolean, margin: Int, name: String, prog: (Int, Int) -> Unit): Uri {
-        val doc = PdfDocument()
-        var n = 0
-        uris.forEachIndexed { i, u ->
-            prog(i, uris.size)
-            val bmp = loadBitmap(ctx, u, 2400) ?: return@forEachIndexed
-            val land = bmp.width > bmp.height
-            val pw: Int
-            val ph: Int
-            if (a4) { pw = if (land) 842 else 595; ph = if (land) 595 else 842 } else { pw = bmp.width; ph = bmp.height }
-            n++
-            val page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, n).create())
-            val c = page.canvas
-            c.drawColor(Color.WHITE)
-            val m = if (a4) margin.toFloat() else 0f
-            val sc = min((pw - 2 * m) / bmp.width, (ph - 2 * m) / bmp.height)
-            val w = bmp.width * sc
-            val h = bmp.height * sc
-            val l = (pw - w) / 2f
-            val t = (ph - h) / 2f
-            c.drawBitmap(bmp, null, RectF(l, t, l + w, t + h), Paint(Paint.FILTER_BITMAP_FLAG))
-            doc.finishPage(page)
-            bmp.recycle()
-        }
-        if (n == 0) { doc.close(); error("None of the selected images could be read") }
         val (uri, os) = Store.create(ctx, "$name.pdf", "application/pdf")
-        os.use { doc.writeTo(it) }
-        doc.close()
+        val bos = BufferedOutputStream(os)
+        val wr = JpegPdfWriter(bos)
+        var n = 0
+        try {
+            uris.forEachIndexed { i, u ->
+                prog(i, uris.size)
+                val bmp = loadBitmap(ctx, u, 2600) ?: return@forEachIndexed
+                val land = bmp.width > bmp.height
+                val pw: Int
+                val ph: Int
+                if (a4) { pw = if (land) 842 else 595; ph = if (land) 595 else 842 } else { pw = bmp.width; ph = bmp.height }
+                val m = if (a4) margin.toFloat() else 0f
+                val sc = min((pw - 2 * m) / bmp.width, (ph - 2 * m) / bmp.height)
+                val w = bmp.width * sc
+                val h = bmp.height * sc
+                val l = (pw - w) / 2f
+                val t = (ph - h) / 2f
+                wr.addImagePage(pw, ph, toJpeg(bmp, 90), bmp.width, bmp.height, l, ph - t - h, w, h)
+                n++
+                bmp.recycle()
+            }
+            if (n == 0) error("None of the selected images could be read")
+            wr.finish()
+            bos.close()
+        } catch (e: Throwable) {
+            try { bos.close() } catch (x: Exception) { }
+            try { ctx.contentResolver.delete(uri, null, null) } catch (x: Exception) { }
+            throw e
+        }
         return uri
+    }
+
+    private fun toJpeg(bmp: Bitmap, q: Int): ByteArray {
+        var src = bmp
+        if (bmp.hasAlpha()) {
+            src = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
+            val c = Canvas(src)
+            c.drawColor(Color.WHITE)
+            c.drawBitmap(bmp, 0f, 0f, null)
+        }
+        val b = ByteArrayOutputStream()
+        src.compress(Bitmap.CompressFormat.JPEG, q, b)
+        if (src !== bmp) src.recycle()
+        return b.toByteArray()
+    }
+
+    // ---------- Compress PDF ----------
+    fun compressPdf(ctx: Context, uri: Uri, level: Int, name: String, prog: (Int, Int) -> Unit): Triple<Uri, Long, Long> {
+        val dpi = intArrayOf(150, 120, 96)[level]
+        val q = intArrayOf(85, 72, 58)[level]
+        val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: error("Cannot open this PDF")
+        val before = pfd.statSize
+        val (out, os) = Store.create(ctx, "$name.pdf", "application/pdf")
+        val bos = BufferedOutputStream(os)
+        val wr = JpegPdfWriter(bos)
+        try {
+            val r = PdfRenderer(pfd)
+            try {
+                for (i in 0 until r.pageCount) {
+                    prog(i, r.pageCount)
+                    val pg = r.openPage(i)
+                    try {
+                        val sc = min(dpi / 72f, 3000f / maxOf(pg.width, pg.height))
+                        val bmp = Bitmap.createBitmap(
+                            maxOf(1, (pg.width * sc).toInt()), maxOf(1, (pg.height * sc).toInt()), Bitmap.Config.ARGB_8888
+                        )
+                        bmp.eraseColor(Color.WHITE)
+                        pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bmp.setHasAlpha(false)
+                        wr.addImagePage(pg.width, pg.height, toJpeg(bmp, q), bmp.width, bmp.height,
+                            0f, 0f, pg.width.toFloat(), pg.height.toFloat())
+                        bmp.recycle()
+                    } finally { pg.close() }
+                }
+            } finally { r.close() }
+            wr.finish()
+            bos.close()
+            val after = wr.size
+            if (after >= before) error("This PDF is already well optimised, so compressing would not make it smaller.")
+            return Triple(out, before, after)
+        } catch (e: Throwable) {
+            try { bos.close() } catch (x: Exception) { }
+            try { ctx.contentResolver.delete(out, null, null) } catch (x: Exception) { }
+            throw e
+        } finally { pfd.close() }
     }
 
     // ---------- PDF -> Images ----------
@@ -380,5 +441,49 @@ object Converters {
         os.use { doc.writeTo(it) }
         doc.close()
         return u
+    }
+}
+
+/** Minimal PDF writer that embeds JPEG data directly (DCTDecode) so files stay small. */
+class JpegPdfWriter(private val os: OutputStream) {
+    var size = 0L
+        private set
+    private val offs = HashMap<Int, Long>()
+    private val kids = ArrayList<Int>()
+    private var next = 3
+
+    private fun wb(b: ByteArray) { os.write(b); size += b.size }
+    private fun ws(s: String) { wb(s.toByteArray(Charsets.ISO_8859_1)) }
+    private fun start(id: Int) { offs[id] = size; ws("$id 0 obj\n") }
+    private fun f(v: Float) = String.format(java.util.Locale.US, "%.2f", v)
+
+    init { ws("%PDF-1.4\n") }
+
+    fun addImagePage(pw: Int, ph: Int, jpeg: ByteArray, iw: Int, ih: Int, x: Float, y: Float, wd: Float, ht: Float) {
+        val img = next++
+        val cont = next++
+        val pg = next++
+        start(img)
+        ws("<< /Type /XObject /Subtype /Image /Width $iw /Height $ih /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.size} >>\nstream\n")
+        wb(jpeg)
+        ws("\nendstream\nendobj\n")
+        val c = "q ${f(wd)} 0 0 ${f(ht)} ${f(x)} ${f(y)} cm /Im0 Do Q"
+        start(cont)
+        ws("<< /Length ${c.length} >>\nstream\n$c\nendstream\nendobj\n")
+        start(pg)
+        ws("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $pw $ph] /Resources << /XObject << /Im0 $img 0 R >> >> /Contents $cont 0 R >>\nendobj\n")
+        kids.add(pg)
+    }
+
+    fun finish() {
+        start(2)
+        ws("<< /Type /Pages /Kids [" + kids.joinToString(" ") { "$it 0 R" } + "] /Count ${kids.size} >>\nendobj\n")
+        start(1)
+        ws("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        val xr = size
+        ws("xref\n0 $next\n0000000000 65535 f \n")
+        for (id in 1 until next) ws(String.format(java.util.Locale.US, "%010d 00000 n \n", offs[id] ?: 0L))
+        ws("trailer\n<< /Size $next /Root 1 0 R >>\nstartxref\n$xr\n%%EOF\n")
+        os.flush()
     }
 }

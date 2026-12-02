@@ -34,7 +34,9 @@ enum class Tool(
     PDF2WORD("PDF to Word", "Edit PDF text in Word", "\uD83D\uDCC4", 0xFFF43F5E.toInt(), 0xFFF97316.toInt(),
         "Convert to Word", "Extract the text of a PDF into an editable Word document.", "Choose PDF"),
     PDF2IMG("PDF to Image", "Every page as a picture", "\uD83D\uDCF7", 0xFFF59E0B.toInt(), 0xFFEF4444.toInt(),
-        "Convert to Images", "Save each page of a PDF as a high-quality image.", "Choose PDF")
+        "Convert to Images", "Save each page of a PDF as a high-quality image.", "Choose PDF"),
+    COMPRESS("Compress PDF", "Shrink the file size", "\uD83D\uDCE6", 0xFF22C55E.toInt(), 0xFF0EA5A0.toInt(),
+        "Compress PDF", "Make a PDF much smaller while keeping images sharp. Great for sending by WhatsApp or email.", "Choose PDF")
 }
 
 class MainActivity : ComponentActivity() {
@@ -181,10 +183,11 @@ class MainActivity : ComponentActivity() {
         col.addView(tv("Convert images, Word and PDF files in a few taps.", 15f, MUTE).apply { layoutParams = lp(-1, -2, 10) })
         col.addView(label("Tools", 26))
         val tools = Tool.values()
-        for (r in 0..1) {
+        for (r in tools.indices step 2) {
             col.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; layoutParams = lp(-1, -2, 12)
-                addView(toolCard(tools[r * 2], 0, 6)); addView(toolCard(tools[r * 2 + 1], 6, 0))
+                if (r + 1 < tools.size) { addView(toolCard(tools[r], 0, 6)); addView(toolCard(tools[r + 1], 6, 0)) }
+                else addView(toolCard(tools[r], 0, 0))
             })
         }
         col.addView(label("Recent files", 28))
@@ -245,7 +248,7 @@ class MainActivity : ComponentActivity() {
     private fun openTool(t: Tool) {
         tool = t; backCb.isEnabled = true
         selected.clear(); thumbs.clear(); busy = false
-        optA = 0; optB = if (t == Tool.IMG2PDF) 1 else 0
+        optA = if (t == Tool.COMPRESS) 1 else 0; optB = if (t == Tool.IMG2PDF) 1 else 0
 
         val col = vcol(20, 24, 20, 40)
         col.addView(LinearLayout(this).apply {
@@ -279,6 +282,11 @@ class MainActivity : ComponentActivity() {
             }
             Tool.PDF2IMG -> { opt.addView(label("Image format")); opt.addView(seg(listOf("PNG", "JPG"), 0) { optA = it }) }
             Tool.WORD2PDF -> opt.addView(tv("Keeps text, headings, bold/italic, lists and tables. Pictures inside the document are skipped.", 13f, MUTE))
+            Tool.COMPRESS -> {
+                opt.addView(label("Compression level"))
+                opt.addView(seg(listOf("Light", "Balanced", "Strong"), 1) { optA = it })
+                opt.addView(tv("Light keeps the best quality \u2022 Balanced is recommended \u2022 Strong gives the smallest file. Pages are re-encoded as optimised images, so text stays sharp but can no longer be selected.", 13f, MUTE).apply { layoutParams = lp(-2, -2, 10) })
+            }
             Tool.PDF2WORD -> opt.addView(tv("Text is extracted page by page. Scanned pages are read with built-in OCR, fully offline.", 13f, MUTE))
         }
         opt.addView(label("Output name", 16))
@@ -326,7 +334,7 @@ class MainActivity : ComponentActivity() {
             val nm = Store.displayName(this, list[0])
             if (t == Tool.WORD2PDF && !nm.lowercase().endsWith(".docx")) { toast("Please choose a .docx file (older .doc files are not supported)"); return }
             selected.clear(); selected.add(list[0])
-            nameIn?.setText(nm.substringBeforeLast('.'))
+            nameIn?.setText(nm.substringBeforeLast('.') + if (t == Tool.COMPRESS) "_compressed" else "")
         }
         resultBox?.removeAllViews(); statusTv?.text = ""
         renderFiles()
@@ -384,13 +392,22 @@ class MainActivity : ComponentActivity() {
         }
         Thread {
             try {
+                var note: String? = null
                 val out: List<Uri> = when (t) {
                     Tool.IMG2PDF -> listOf(Converters.imagesToPdf(this, files, a == 0, intArrayOf(0, 24, 48)[b], name, prog))
                     Tool.WORD2PDF -> listOf(Converters.docxToPdf(this, files[0], name, prog))
                     Tool.PDF2WORD -> listOf(Converters.pdfToDocx(this, files[0], name, prog))
                     Tool.PDF2IMG -> Converters.pdfToImages(this, files[0], a == 0, name, prog)
+                    Tool.COMPRESS -> {
+                        val r = Converters.compressPdf(this, files[0], a, name, prog)
+                        val pct = 100 - (r.third * 100 / r.second).toInt()
+                        note = "Reduced from " + Formatter.formatShortFileSize(this, r.second) + " to " +
+                            Formatter.formatShortFileSize(this, r.third) + "  (" + pct + "% smaller)"
+                        listOf(r.first)
+                    }
                 }
-                runOnUiThread { done(out) }
+                val note2 = note
+                runOnUiThread { done(out, note2) }
             } catch (e: Throwable) {
                 runOnUiThread { fail(e) }
             }
@@ -407,7 +424,7 @@ class MainActivity : ComponentActivity() {
         statusTv?.text = "Could not convert: $m"
     }
 
-    private fun done(out: List<Uri>) {
+    private fun done(out: List<Uri>, note: String? = null) {
         busy = false
         bar?.visibility = View.GONE
         convertBtn?.alpha = 1f
@@ -417,6 +434,7 @@ class MainActivity : ComponentActivity() {
         box.addView(card(18).apply {
             background = rr(0xFF12301F.toInt(), 0xFF1F7A45.toInt(), 22)
             addView(tv("\u2713  Done! Saved to Downloads/PDF Studio", 15f, 0xFF4ADE80.toInt(), true))
+            if (note != null) addView(tv(note, 15f, 0xFF86EFAC.toInt(), true).apply { layoutParams = lp(-2, -2, 8) })
             if (out.size == 1) {
                 addView(tv(first, 14f, Color.WHITE).apply { layoutParams = lp(-2, -2, 8) })
             } else addView(tv("${out.size} images created", 14f, Color.WHITE).apply { layoutParams = lp(-2, -2, 8) })
